@@ -614,10 +614,9 @@
       }
     ];
 
-    const APPS_SCRIPT_TEMPLATE = `// Deploy as a Web App in Google Apps Script (script.google.com)
-// Execute as: Me | Who has access: Anyone -> gives a permanent embeddable URL!
+    const APPS_SCRIPT_TEMPLATE = `// Paste into script.google.com -> Deploy -> Manage deployments -> Edit -> New version
 const DEFAULT_FOLDER_ID = '1Vwo8ya7vSnkZ-AI-WQAlGmNzfwVORYkq';
-const SHEET_ID = 'YOUR_GOOGLE_SHEET_ID';
+const SHEET_ID = '1OkZyWuXIDiZAEfAzj3CrAxJua0e9UcNgYB13j1-_pog';
 
 function doGet(e) {
   const p = (e && e.parameter) || {};
@@ -635,25 +634,29 @@ function doGet(e) {
       });
     }
   }
-  if (p.embed === '1') {
-    const html = '<!DOCTYPE html><html><body style="margin:0;background:#0f172a;color:#fff;font-family:sans-serif;display:flex;flex-direction:column;height:100vh">' +
-      '<div style="flex:1;display:flex;align-items:center;justify-content:center;position:relative;background:#000">' +
-      '<img id="im" style="max-width:100%;max-height:100%;object-fit:contain">' +
-      '<button onclick="go(-1)" style="position:absolute;left:12px;top:50%;transform:translateY(-50%);background:rgba(0,0,0,.6);color:#fff;border:0;width:36px;height:36px;border-radius:999px;cursor:pointer">&#8249;</button>' +
-      '<button onclick="go(1)" style="position:absolute;right:12px;top:50%;transform:translateY(-50%);background:rgba(0,0,0,.6);color:#fff;border:0;width:36px;height:36px;border-radius:999px;cursor:pointer">&#8250;</button></div>' +
-      '<div id="cap" style="padding:10px 14px;font-size:13px"></div>' +
-      '<script>const S=' + JSON.stringify(images) + ';let i=0;function show(){if(!S.length)return;im.src=S[i].src;cap.textContent=S[i].title;}function go(d){i=(i+d+S.length)%S.length;show();}show();<\/script></body></html>';
-    return HtmlService.createHtmlOutput(html).setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
-  }
+  const feedback = {};
+  try {
+    const sheet = SpreadsheetApp.openById(SHEET_ID).getSheets()[0];
+    const rows = sheet.getDataRange().getValues();
+    for (let r = 0; r < rows.length; r++) {
+      const [ts, fId, imgId, author, type, val] = rows[r];
+      if (!imgId || (fId && fId !== folderId)) continue;
+      if (!feedback[imgId]) feedback[imgId] = { votes: 0, reactions: {}, status: 'pending', notes: [] };
+      if (type === 'vote') feedback[imgId].votes += Number(val) || 1;
+      else if (type === 'reaction' && val) feedback[imgId].reactions[val] = (feedback[imgId].reactions[val] || 0) + 1;
+      else if (type === 'status' && val) feedback[imgId].status = val;
+      else if (type === 'note' && val) feedback[imgId].notes.push({ id: 'gs-' + r, author: author || 'Reviewer', text: String(val), time: ts ? String(ts).slice(0, 16) : '' });
+    }
+  } catch (err) {}
   return ContentService
-    .createTextOutput(JSON.stringify({ folderTitle: folder.getName(), images }))
+    .createTextOutput(JSON.stringify({ folderTitle: folder.getName(), images, feedback }))
     .setMimeType(ContentService.MimeType.JSON);
 }
 
 function doPost(e) {
-  const payload = JSON.parse(e.postData.contents);
-  const sheet = SpreadsheetApp.openById(SHEET_ID).getActiveSheet();
-  sheet.appendRow([new Date(), payload.imageId, payload.author, payload.reaction || '', payload.note || '']);
+  const d = JSON.parse(e.postData.contents);
+  const sheet = SpreadsheetApp.openById(SHEET_ID).getSheets()[0];
+  sheet.appendRow([new Date(), d.folderId || '', d.imageId || '', d.author || 'Reviewer', d.type || '', d.value || '']);
   return ContentService
     .createTextOutput(JSON.stringify({ ok: true }))
     .setMimeType(ContentService.MimeType.JSON);
@@ -734,7 +737,7 @@ function doPost(e) {
     function loadSavedState() {
       snapshotActiveProject();
       try {
-        const raw = localStorage.getItem('drivereel_projects_v8');
+        const raw = localStorage.getItem('drivereel_projects_v9');
         if (raw) {
           const parsed = JSON.parse(raw);
           if (parsed.projects && typeof parsed.projects === 'object') {
@@ -753,7 +756,7 @@ function doPost(e) {
     function saveState() {
       snapshotActiveProject();
       try {
-        localStorage.setItem('drivereel_projects_v8', JSON.stringify({
+        localStorage.setItem('drivereel_projects_v9', JSON.stringify({
           activeProjectId: state.activeProjectId,
           reviewerName: state.reviewerName,
           projects: state.projects
@@ -803,6 +806,23 @@ function doPost(e) {
       return Object.values(img.reactions || {}).reduce((a, b) => a + b, 0);
     }
 
+    function postFeedbackEvent(imageId, type, value) {
+      if (!state.scriptUrl) return;
+      try {
+        fetch(state.scriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            folderId: state.folderId,
+            imageId,
+            author: state.reviewerName.trim() || 'Reviewer',
+            type,
+            value
+          })
+        }).catch(() => {});
+      } catch (e) {}
+    }
+
     function toggleVote(imageId) {
       const img = state.images.find(i => i.id === imageId);
       if (!img) return;
@@ -811,9 +831,7 @@ function doPost(e) {
       img.votes = img.userVoted ? img.votes + 1 : Math.max(0, img.votes - 1);
       saveState();
       renderAll();
-      if (state.folderId && state.scriptUrl) {
-        fetchDriveFolder(state.folderId, '', state.scriptUrl);
-      }
+      postFeedbackEvent(imageId, 'vote', img.userVoted ? 1 : -1);
     }
 
     function toggleReaction(imageId, emoji) {
@@ -831,6 +849,7 @@ function doPost(e) {
       }
       saveState();
       renderAll();
+      if (!active) postFeedbackEvent(imageId, 'reaction', emoji);
     }
 
     function setStatus(imageId, status) {
@@ -839,7 +858,8 @@ function doPost(e) {
       img.status = status;
       saveState();
       renderAll();
-      showToast('Status updated');
+      postFeedbackEvent(imageId, 'status', status);
+      showToast('Status saved');
     }
 
     function addNote(imageId, text) {
@@ -857,7 +877,8 @@ function doPost(e) {
       });
       saveState();
       renderAll();
-      showToast('Note added');
+      postFeedbackEvent(imageId, 'note', clean);
+      showToast('Note saved');
     }
 
     function deleteNote(imageId, noteId) {
@@ -1246,21 +1267,25 @@ function go(d){i=(i+d+S.length)%S.length;show();}show();${cfg.autoplay ? `setInt
           if (data.folderTitle && (state.folderTitle === 'Showcase' || state.folderTitle.startsWith('Drive Folder'))) {
             state.folderTitle = data.folderTitle;
           }
+          const fbMap = data.feedback || {};
           state.images = data.images.map((f, idx) => {
             const id = f.id || ('drv-' + idx);
             const prev = prevById[id];
+            const fb = fbMap[id];
             const cleanTitle = (f.title || 'Image ' + (idx + 1)).replace(/\.[^/.]+$/, '');
-            return prev ? { ...prev, title: cleanTitle, filename: f.title || prev.filename, src: f.src } : {
+            const baseReacts = { '👍': 0, '❤️': 0, '🔥': 0, '🤔': 0, '👀': 0 };
+            if (fb && fb.reactions) Object.assign(baseReacts, fb.reactions);
+            return {
               id,
               title: cleanTitle,
-              filename: f.title || ('image_' + (idx + 1) + '.jpg'),
+              filename: f.title || (prev && prev.filename) || ('image_' + (idx + 1) + '.jpg'),
               src: f.src,
-              status: 'pending',
-              votes: 0,
-              userVoted: false,
-              reactions: { '👍': 0, '❤️': 0, '🔥': 0, '🤔': 0, '👀': 0 },
-              userReacted: {},
-              notes: []
+              status: (fb && fb.status) || (prev && prev.status) || 'pending',
+              votes: fb ? Math.max(0, fb.votes || 0) : ((prev && prev.votes) || 0),
+              userVoted: prev ? !!prev.userVoted : false,
+              reactions: fb ? baseReacts : ((prev && prev.reactions) || baseReacts),
+              userReacted: (prev && prev.userReacted) || {},
+              notes: (fb && Array.isArray(fb.notes) && fb.notes.length) ? fb.notes : ((prev && prev.notes) || [])
             };
           });
           saveState();
@@ -1718,6 +1743,9 @@ function go(d){i=(i+d+S.length)%S.length;show();}show();${cfg.autoplay ? `setInt
         setTab('slideshow');
       }
       renderAll();
+      if (state.folderId && state.scriptUrl) {
+        fetchDriveFolder(state.folderId, '', state.scriptUrl);
+      }
     }
 
     window.addEventListener('DOMContentLoaded', init);
