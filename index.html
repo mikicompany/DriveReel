@@ -620,6 +620,13 @@ const SHEET_ID = '1OkZyWuXIDiZAEfAzj3CrAxJua0e9UcNgYB13j1-_pog';
 
 function doGet(e) {
   const p = (e && e.parameter) || {};
+  if (p.action === 'save') {
+    const sheet = SpreadsheetApp.openById(SHEET_ID).getSheets()[0];
+    sheet.appendRow([new Date(), p.folder || '', p.imageId || '', p.author || 'Reviewer', p.type || '', p.value || '']);
+    return ContentService
+      .createTextOutput(JSON.stringify({ ok: true }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
   const folderId = p.folder || p.folderId || DEFAULT_FOLDER_ID;
   const folder = DriveApp.getFolderById(folderId);
   const files = folder.getFiles();
@@ -809,17 +816,18 @@ function doPost(e) {
     function postFeedbackEvent(imageId, type, value) {
       if (!state.scriptUrl) return;
       try {
-        fetch(state.scriptUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({
-            folderId: state.folderId,
-            imageId,
-            author: state.reviewerName.trim() || 'Reviewer',
-            type,
-            value
-          })
-        }).catch(() => {});
+        const qs = new URLSearchParams({
+          action: 'save',
+          folder: state.folderId || '',
+          imageId: imageId || '',
+          author: state.reviewerName.trim() || 'Reviewer',
+          type: type || '',
+          value: String(value ?? '')
+        });
+        fetch(`${state.scriptUrl}?${qs.toString()}`)
+          .then(r => r.json())
+          .then(d => { if (!d || !d.ok) showToast('Sheet save failed'); })
+          .catch(() => showToast('Sheet save error'));
       } catch (e) {}
     }
 
